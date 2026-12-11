@@ -1,15 +1,17 @@
 import pytest
 from fastapi.testclient import TestClient
 
-from app.main import app
+from app.main import app, inference_service
 from app.store import store
 
 
 @pytest.fixture(autouse=True)
 def _clean_store():
     store.clear()
+    inference_service.reset()
     yield
     store.clear()
+    inference_service.reset()
 
 
 @pytest.fixture()
