@@ -22,9 +22,11 @@ from .ingest import (
     validate_rows,
 )
 from .inference import fit_dataset, predict_batch
+from .reliability import ReliableInferenceService, RetryExhausted, TransientInferenceError
 from .store import MAX_BATCH_SIZE, MAX_UPLOAD_BYTES, SLO_BUDGET_MS, store
 
 app = FastAPI(title="Tabular Inference Platform", version=__version__)
+inference_service = ReliableInferenceService()
 
 
 class QueryRequest(BaseModel):
@@ -39,6 +41,13 @@ class JobRequest(BaseModel):
     batch_size: int = 128
     timeout_ms: int = 5000
     simulate_delay_ms: int = 0
+
+
+class PredictRequest(BaseModel):
+    dataset_id: str
+    rows: list[dict[str, Any]] = Field(min_length=1, max_length=MAX_BATCH_SIZE)
+    # Fault injection (like simulate_delay_ms): the first N model attempts raise a transient error.
+    simulate_transient_failures: int = Field(default=0, ge=0, le=10)
 
 
 FRONTEND_INDEX = Path(__file__).resolve().parent.parent / "frontend" / "index.html"
@@ -262,6 +271,38 @@ def get_job(job_id: str):
 @app.get("/jobs")
 def list_jobs():
     return {"jobs": [_public_job(j) for j in store.jobs.values()]}
+
+
+@app.post("/predict")
+def predict(body: PredictRequest):
+    """Online inference against an uploaded dataset's fit, behind cache + retry + cost tracking."""
+    ds = store.datasets.get(body.dataset_id)
+    if ds is None:
+        raise HTTPException(status_code=404, detail="unknown_dataset")
+    if "fit" not in ds:
+        ds["fit"] = fit_dataset(ds["rows"], ds["schema"])
+    schema, fit = ds["schema"], ds["fit"]
+
+    def model_call(rows: list[dict[str, Any]], attempt: int) -> list[dict[str, Any]]:
+        if attempt <= body.simulate_transient_failures:
+            raise TransientInferenceError(f"simulated transient failure on attempt {attempt}")
+        return predict_batch(rows, schema, fit)
+
+    try:
+        result = inference_service.predict(body.dataset_id, body.rows, model_call)
+    except RetryExhausted as exc:
+        store.add_audit("predict_failed", {"dataset_id": body.dataset_id, "attempts": exc.attempts})
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "inference_unavailable", "attempts": exc.attempts},
+            headers={"Retry-After": "1"},
+        ) from exc
+    return {"dataset_id": body.dataset_id, **result}
+
+
+@app.get("/metrics/inference")
+def inference_metrics():
+    return inference_service.snapshot()
 
 
 @app.get("/metrics/slo")
